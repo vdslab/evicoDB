@@ -24,19 +24,12 @@ RETRY_STATUS_CODES = [429, 500, 502, 503, 504]
 # Fixed generation settings so a run can be reproduced; vary --seed to get independent runs for consensus.py
 TEMPERATURE = 0.0
 DEFAULT_SEED = 1
-
-try:
-    from google import genai
-    from google.genai import types
-except ImportError:
-    print(
-        "Error: google-genai is not installed. Please run pip install -r requirements.txt inside .venv first.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+DEFAULT_MODEL = "gemini-3.8-flash"
+# --backend openai: an OpenAI-compatible server such as vLLM (Cloud Run GPU, DGX Spark) or Ollama
+DEFAULT_OPENAI_BASE_URL = "http://localhost:8000/v1"
 
 
-# Response schema for Gemini: only what the model reads from the text.
+# Response schema: only what the model reads from the text.
 # Run metadata (model, prompt version, source file, token usage) is added by this script.
 class Diagnoses(BaseModel):
     diagnosis: str = Field(
@@ -162,8 +155,117 @@ def get_open_api_schema(model_class) -> dict:
     return clean_schema(schema)
 
 
+# A generator takes (prompt, model_name, seed) and returns (raw JSON text, token usage, model version)
+
+
+def vertex_generator(timeout: float):
+    """Gemini on Vertex AI (needs GCP_PROJECT and GCP_LOCATION)."""
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        sys.exit("Error: google-genai is not installed. Please run pip install -r requirements.txt inside .venv first.")
+
+    gcp_project = os.environ.get("GCP_PROJECT")
+    gcp_location = os.environ.get("GCP_LOCATION")
+    if not gcp_project or not gcp_location:
+        sys.exit(
+            "Error: GCP_PROJECT and GCP_LOCATION must be set as environment variables or in annotator/.env\n"
+            "Please check your .env configuration."
+        )
+
+    client = genai.Client(
+        vertexai=True,
+        project=gcp_project,
+        location=gcp_location,
+        http_options=types.HttpOptions(
+            timeout=int(timeout * 1000),
+            retry_options=types.HttpRetryOptions(
+                attempts=API_ATTEMPTS,
+                initial_delay=10,
+                max_delay=120,
+                http_status_codes=RETRY_STATUS_CODES,
+            ),
+        ),
+    )
+    schema = get_open_api_schema(ExtractionResult)
+
+    def generate(prompt: str, model_name: str, seed: int):
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=TEMPERATURE,
+                seed=seed,
+            ),
+        )
+        if not response.text:
+            raise ValueError("Empty response received from Vertex AI API.")
+        meta = response.usage_metadata
+        usage = {
+            "prompt_tokens": getattr(meta, "prompt_token_count", 0) or 0,
+            "output_tokens": getattr(meta, "candidates_token_count", 0) or 0,
+            "thinking_tokens": getattr(meta, "thoughts_token_count", 0) or 0,
+            "total_tokens": getattr(meta, "total_token_count", 0) or 0,
+        }
+        # The exact model version that answered, to tell runs of a moving alias apart
+        return response.text, usage, response.model_version
+
+    return generate
+
+
+def openai_generator(base_url: str, timeout: float):
+    """An OpenAI-compatible chat completions API (vLLM, Ollama). The JSON schema is enforced by the server."""
+    import httpx
+
+    headers = {}
+    if os.environ.get("OPENAI_API_KEY"):
+        headers["Authorization"] = f"Bearer {os.environ['OPENAI_API_KEY']}"
+    client = httpx.Client(base_url=base_url, timeout=timeout, headers=headers)
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": "extraction_result", "schema": ExtractionResult.model_json_schema()},
+    }
+
+    def generate(prompt: str, model_name: str, seed: int):
+        r = client.post(
+            "/chat/completions",
+            json={
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": TEMPERATURE,
+                "seed": seed,
+                "response_format": response_format,
+            },
+        )
+        r.raise_for_status()
+        data = r.json()
+        choice = data["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ValueError("Output was cut off at the model's token limit.")
+        raw_output = choice["message"].get("content")
+        if not raw_output:
+            raise ValueError("Empty response received from the OpenAI-compatible API.")
+        # A small model can still produce JSON that breaks the schema; fail here so the file is retried
+        ExtractionResult.model_validate_json(raw_output)
+        u = data.get("usage") or {}
+        # completion_tokens includes reasoning; split it like Gemini's output/thinking counts
+        thinking = (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+        usage = {
+            "prompt_tokens": u.get("prompt_tokens", 0),
+            "output_tokens": u.get("completion_tokens", 0) - thinking,
+            "thinking_tokens": thinking,
+            "total_tokens": u.get("total_tokens", 0),
+        }
+        return raw_output, usage, data.get("model")
+
+    return generate
+
+
 def run_extraction(
-    client: "genai.Client",
+    generate,
     prompt_path: Path,
     input_path: Path,
     output_path: Path,
@@ -180,35 +282,13 @@ def run_extraction(
 
     prompt = prompt_tmpl.replace("{{INPUT_TEXT}}", input_text)
 
-    print(f"Calling Gemini model '{model_name}' on '{input_path.name}'...")
+    print(f"Calling model '{model_name}' on '{input_path.name}'...")
 
     try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=get_open_api_schema(ExtractionResult),
-                temperature=TEMPERATURE,
-                seed=seed,
-            ),
-        )
-
-        raw_output = response.text
-        if not raw_output:
-            raise ValueError("Empty response received from Vertex AI API.")
+        raw_output, usage, model_version = generate(prompt, model_name, seed)
 
         # Parse output to ensure it matches the schema and is valid JSON
         result_json = json.loads(raw_output)
-
-        # Token usage reported by the API
-        meta = response.usage_metadata
-        usage = {
-            "prompt_tokens": getattr(meta, "prompt_token_count", 0) or 0,
-            "output_tokens": getattr(meta, "candidates_token_count", 0) or 0,
-            "thinking_tokens": getattr(meta, "thoughts_token_count", 0) or 0,
-            "total_tokens": getattr(meta, "total_token_count", 0) or 0,
-        }
         print(
             f"Token usage: prompt={usage['prompt_tokens']} output={usage['output_tokens']} "
             f"thinking={usage['thinking_tokens']} total={usage['total_tokens']}"
@@ -219,8 +299,7 @@ def run_extraction(
             "ocr_sources": {"source_name": input_path.name},
             "extraction_runs": {
                 "model_name": model_name,
-                # The exact model version that answered, to tell runs of a moving alias apart
-                "model_version": response.model_version,
+                "model_version": model_version,
                 "prompt_version": prompt_version,
                 "temperature": TEMPERATURE,
                 "seed": seed,
@@ -248,7 +327,22 @@ def run_extraction(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Batch extract information from medical texts using Vertex AI (Gemini)"
+        description="Batch extract information from medical texts using Vertex AI (Gemini) "
+        "or an OpenAI-compatible server (e.g. Gemma on vLLM)"
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["vertex", "openai"],
+        default="vertex",
+        help="vertex: Gemini on Vertex AI (default). openai: an OpenAI-compatible API at "
+        f"$OPENAI_BASE_URL (default {DEFAULT_OPENAI_BASE_URL}), e.g. vLLM or Ollama",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=f"Model name (default: $ANNOTATOR_GEMINI_MODEL or $GEMINI_MODEL, else {DEFAULT_MODEL}); "
+        "required with --backend openai, e.g. google/gemma-4-E4B-it",
     )
     parser.add_argument(
         "--prompt",
@@ -295,35 +389,18 @@ def main():
     )
     args = parser.parse_args()
 
-    # Check GCP project configuration
-    gcp_project = os.environ.get("GCP_PROJECT")
-    gcp_location = os.environ.get("GCP_LOCATION")
-    model_name = os.environ.get(
-        "ANNOTATOR_GEMINI_MODEL", os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-    )
-
-    if not gcp_project or not gcp_location:
-        print(
-            "Error: GCP_PROJECT and GCP_LOCATION must be set as environment variables or in annotator/.env",
-            file=sys.stderr,
+    if args.backend == "openai":
+        if not args.model:
+            sys.exit("Error: --model is required with --backend openai (e.g. google/gemma-4-E4B-it)")
+        model_name = args.model
+        generate = openai_generator(
+            os.environ.get("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL), args.timeout
         )
-        print("Please check your .env configuration.", file=sys.stderr)
-        sys.exit(1)
-
-    client = genai.Client(
-        vertexai=True,
-        project=gcp_project,
-        location=gcp_location,
-        http_options=types.HttpOptions(
-            timeout=int(args.timeout * 1000),
-            retry_options=types.HttpRetryOptions(
-                attempts=API_ATTEMPTS,
-                initial_delay=10,
-                max_delay=120,
-                http_status_codes=RETRY_STATUS_CODES,
-            ),
-        ),
-    )
+    else:
+        model_name = args.model or os.environ.get(
+            "ANNOTATOR_GEMINI_MODEL", os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
+        )
+        generate = vertex_generator(args.timeout)
 
     prompt_path = Path(args.prompt)
     if not prompt_path.exists():
@@ -379,7 +456,7 @@ def main():
         # Retry errors left after the SDK's own retries (or invalid JSON) before giving up on a file
         for attempt in range(1, MAX_ATTEMPTS + 1):
             usage = run_extraction(
-                client,
+                generate,
                 prompt_path,
                 txt_file,
                 out_json_file,
