@@ -101,6 +101,74 @@ docker run --rm \
   annotator --input-dir=/mnt/data/input/lung --run-id=local-test --resume
 ```
 
+## Gemma（GPU）で回す
+
+Gemma 4 などのオープンモデルは、GPU 付きのジョブの中で vLLM を立てて、そこに extract.py（`--backend openai`）から投げる。`annotator/run-vllm.sh` がこの 2 つをまとめて行う（DGX Spark など、vLLM が入った GPU マシンでもそのまま使える）。
+
+- イメージは Docker Hub の vLLM（`vllm/vllm-openai`）をそのまま使い、extract.py・プロンプト・run-vllm.sh はバケットに置いてマウントから読む（約 11GB のイメージを Artifact Registry に push しなくて済む）
+- モデルの重みは、起動するたびに Hugging Face から落とす（Gemma 4 は Apache 2.0 で、トークンは要らない）
+- 生成の設定（temperature 0、`--seed`）、出力の JSON の形、`--resume`、タスクの分け方は Gemini のときと同じ。JSON の `model_name` にモデル名が入る
+
+### GPU とリージョン
+
+Cloud Run の GPU は東京（`asia-northeast1`）にはない。2026-12-02 に確認した、このプロジェクトで使えるもの：
+
+| GPU | メモリ | 使えたリージョン | 向くモデル |
+| --- | --- | --- | --- |
+| L4 | 24GB | `asia-southeast1`（シンガポール）、`europe-west1`、`europe-west4` | E2B、E4B |
+| RTX PRO 6000 | 96GB | `asia-southeast1`、`us-central1`、`europe-west4`、`asia-south2` | 26B-A4B、31B |
+
+- ジョブの GPU はゾーン冗長なし（`--no-gpu-zonal-redundancy`）でしか作れない
+- L4 は CPU 4〜8・メモリ 16〜32Gi、RTX PRO 6000 は CPU 20・メモリ 80Gi で作る。Cloud Run のファイルシステムはメモリ上にあるので、落とした重みもメモリを使う
+
+### コードを置いてジョブを作る
+
+```bash
+GREGION=asia-southeast1
+GJOB=annotator-gemma
+# extract.py・run-vllm.sh・プロンプトを変えたら、そのたびに置き直す
+gcloud storage cp annotator/extract.py annotator/run-vllm.sh gs://$BUCKET/code/annotator/
+gcloud storage rsync -r annotator/prompts gs://$BUCKET/code/annotator/prompts
+
+gcloud run jobs deploy $GJOB \
+  --project $PROJECT --region $GREGION \
+  --image docker.io/vllm/vllm-openai:v0.33.0 \
+  --command bash \
+  --service-account $SA \
+  --add-volume name=data,type=cloud-storage,bucket=$BUCKET \
+  --add-volume-mount volume=data,mount-path=/mnt/data \
+  --gpu 1 --gpu-type nvidia-l4 --no-gpu-zonal-redundancy \
+  --cpu 8 --memory 32Gi \
+  --tasks 1 --task-timeout 3h --max-retries 1
+```
+
+### 実行する
+
+`--args` の先頭は run-vllm.sh とモデル名で、そのあとは extract.py の引数。
+
+```bash
+MODEL=google/gemma-4-E4B-it
+RUN=$(date +%Y%m%d-%H%M%S)_prompt-v6.2_gemma-4-E4B
+gcloud run jobs execute $GJOB --project $PROJECT --region $GREGION --async \
+  --args="/mnt/data/code/annotator/run-vllm.sh,$MODEL,--input-dir=/mnt/data/input/lung,--output-dir=/mnt/data/output,--run-id=$RUN,--seed=1,--resume"
+```
+
+- 26B-A4B・31B は、ジョブを `--gpu-type nvidia-rtx-pro-6000 --cpu 20 --memory 80Gi` で作り直してから実行する
+- 結果の取り出しと評価は Gemini のときと同じ（上の「結果を手元に落として評価する」）
+
+### 起動にかかる時間（2026-12-02、E2B・L4 で 1 ファイル）
+
+全体で 18 分。そのうち抽出は 1 ファイル約 50 秒で、ほとんどは vLLM の起動待ち。
+
+| 段階 | 時間 |
+| --- | --- |
+| イメージの取り込み・コンテナの起動 | 約 1.5 分 |
+| 重みのダウンロード（Hugging Face、9.5GiB） | **約 11.5 分**（約 14MB/s） |
+| 読み込み・torch.compile・CUDA graph | 約 2.5 分 |
+
+- 重みのダウンロードは起動のたびにかかるので、ファイルはなるべく 1 回の実行にまとめて流す（タスクを分けると、タスクごとにダウンロードする）
+- 26B-A4B（約 52GB）・31B（約 63GB）は、この速さだと 1 時間前後かかり、メモリ上のファイルシステムにも入りきらない。重みを一度バケットに置いてマウントから読むなど、別のやり方が必要（未確認）
+
 ## 準備済みの環境（2026-11-21 に管理者が構築）
 
 API の有効化、リポジトリ・バケット・サービスアカウントの作成、権限の付与は、すべて管理者（先生）が済ませている。自分で準備する作業はない。
