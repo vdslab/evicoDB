@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Literal
@@ -27,6 +28,18 @@ DEFAULT_SEED = 1
 DEFAULT_MODEL = "gemini-3.8-flash"
 # --backend openai: an OpenAI-compatible server such as vLLM (Cloud Run GPU, DGX Spark) or Ollama
 DEFAULT_OPENAI_BASE_URL = "http://localhost:8000/v1"
+# Output cap for --backend openai: Gemini's longest lung output is about 6,200 tokens, so only a model
+# stuck repeating itself reaches it (without a cap it writes until the context limit and the request times out)
+DEFAULT_MAX_TOKENS = 8192
+
+
+class OutputTruncated(ValueError):
+    """The output hit the token cap. With temperature 0 a retry repeats the same output, so it is not retried.
+    Carries the partial output so it can be saved to tell a loop from a merely long answer."""
+
+    def __init__(self, message: str, partial_output: str = ""):
+        super().__init__(message)
+        self.partial_output = partial_output
 
 
 # Response schema: only what the model reads from the text.
@@ -216,7 +229,7 @@ def vertex_generator(timeout: float):
     return generate
 
 
-def openai_generator(base_url: str, timeout: float):
+def openai_generator(base_url: str, timeout: float, max_tokens: int):
     """An OpenAI-compatible chat completions API (vLLM, Ollama). The JSON schema is enforced by the server."""
     import httpx
 
@@ -237,6 +250,7 @@ def openai_generator(base_url: str, timeout: float):
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": TEMPERATURE,
                 "seed": seed,
+                "max_tokens": max_tokens,
                 "response_format": response_format,
             },
         )
@@ -244,7 +258,10 @@ def openai_generator(base_url: str, timeout: float):
         data = r.json()
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
-            raise ValueError("Output was cut off at the model's token limit.")
+            raise OutputTruncated(
+                f"Output was cut off at {max_tokens} tokens (the model is likely repeating itself).",
+                choice["message"].get("content") or "",
+            )
         raw_output = choice["message"].get("content")
         if not raw_output:
             raise ValueError("Empty response received from the OpenAI-compatible API.")
@@ -314,9 +331,19 @@ def run_extraction(
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(result_json, f, indent=2, ensure_ascii=False)
 
+        # A partial output left by an earlier cut-off attempt no longer applies
+        output_path.with_name(f"{output_path.stem}.truncated.txt").unlink(missing_ok=True)
+
         print(f"Successfully processed: {input_path.name} -> {output_path}")
         return usage
 
+    except OutputTruncated as e:
+        # Keep the partial output next to the JSONs; the .txt suffix keeps it out of evaluate.py and --resume
+        partial_path = output_path.with_name(f"{output_path.stem}.truncated.txt")
+        partial_path.parent.mkdir(parents=True, exist_ok=True)
+        partial_path.write_text(e.partial_output, encoding="utf-8")
+        print(f"Error extracting from {input_path.name}: {e} Partial output: {partial_path}", file=sys.stderr)
+        raise
     except Exception as e:
         import traceback
 
@@ -387,6 +414,20 @@ def main():
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"Timeout in seconds for each API request (default: {DEFAULT_TIMEOUT_SECONDS})",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"--backend openai only: cap on output tokens (default: {DEFAULT_MAX_TOKENS}); "
+        "a file that reaches it fails at once without retries",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Number of files sent to the model at the same time (default: 1). "
+        "A vLLM server batches them, e.g. 4 on one GPU",
+    )
     args = parser.parse_args()
 
     if args.backend == "openai":
@@ -394,7 +435,7 @@ def main():
             sys.exit("Error: --model is required with --backend openai (e.g. google/gemma-4-E4B-it)")
         model_name = args.model
         generate = openai_generator(
-            os.environ.get("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL), args.timeout
+            os.environ.get("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL), args.timeout, args.max_tokens
         )
     else:
         model_name = args.model or os.environ.get(
@@ -445,36 +486,48 @@ def main():
         "thinking_tokens": 0,
         "total_tokens": 0,
     }
-    failed = []
-    skipped = 0
-    for txt_file in txt_files:
+    def process(txt_file: Path):
+        """Extract one file with retries. Returns (usage or None, reason for a failure)."""
         out_json_file = output_dir / f"{txt_file.stem}.json"
-        if args.resume and out_json_file.exists():
-            print(f"Skipping {txt_file.name} (already extracted)")
-            skipped += 1
-            continue
         # Retry errors left after the SDK's own retries (or invalid JSON) before giving up on a file
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            usage = run_extraction(
-                generate,
-                prompt_path,
-                txt_file,
-                out_json_file,
-                model_name,
-                prompt_version,
-                args.seed,
-            )
+            try:
+                usage = run_extraction(
+                    generate,
+                    prompt_path,
+                    txt_file,
+                    out_json_file,
+                    model_name,
+                    prompt_version,
+                    args.seed,
+                )
+            except OutputTruncated:
+                return None, "cut off at the token cap"
             if usage is not None:
-                break
+                return usage, None
             if attempt < MAX_ATTEMPTS:
                 wait = RETRY_WAIT_SECONDS * attempt
                 print(f"Retrying {txt_file.name} in {wait}s (attempt {attempt + 1}/{MAX_ATTEMPTS})...")
                 time.sleep(wait)
-        if usage is None:
-            failed.append(txt_file)
-            continue
-        for k in totals:
-            totals[k] += usage[k]
+        return None, f"failed {MAX_ATTEMPTS} attempts"
+
+    failed = []
+    skipped = 0
+    todo = []
+    for txt_file in txt_files:
+        if args.resume and (output_dir / f"{txt_file.stem}.json").exists():
+            print(f"Skipping {txt_file.name} (already extracted)")
+            skipped += 1
+        else:
+            todo.append(txt_file)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+        for txt_file, (usage, reason) in zip(todo, pool.map(process, todo)):
+            if usage is None:
+                failed.append((txt_file, reason))
+                continue
+            for k in totals:
+                totals[k] += usage[k]
 
     succeeded = len(txt_files) - len(failed) - skipped
     print(
@@ -484,8 +537,8 @@ def main():
 
     if failed:
         print(f"\nFailed {len(failed)}/{len(txt_files)} files:", file=sys.stderr)
-        for f in failed:
-            print(f"  {f}", file=sys.stderr)
+        for f, reason in failed:
+            print(f"  {f} ({reason})", file=sys.stderr)
         sys.exit(1)
 
 
