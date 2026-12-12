@@ -119,6 +119,7 @@ Cloud Run の GPU は東京（`asia-northeast1`）にはない。2026-12-02 に�
 | RTX PRO 6000 | 96GB | `asia-southeast1`、`us-central1`、`europe-west4`、`asia-south2` | 26B-A4B、31B |
 
 - ジョブの GPU はゾーン冗長なし（`--no-gpu-zonal-redundancy`）でしか作れない
+- GPU ジョブのタスクのタイムアウトを 1 時間より長くするには、ジョブを BETA として作る（`gcloud beta run jobs deploy/update`。`gcloud components install beta` が要る）。`gcloud run jobs` のままだと「Long running GPU jobs」のエラーになる
 - L4 は CPU 4〜8・メモリ 16〜32Gi、RTX PRO 6000 は CPU 20・メモリ 80Gi で作る。Cloud Run のファイルシステムはメモリ上にあるので、落とした重みもメモリを使う
 
 ### コードを置いてジョブを作る
@@ -130,7 +131,7 @@ GJOB=annotator-gemma
 gcloud storage cp annotator/extract.py annotator/run-vllm.sh gs://$BUCKET/code/annotator/
 gcloud storage rsync -r annotator/prompts gs://$BUCKET/code/annotator/prompts
 
-gcloud run jobs deploy $GJOB \
+gcloud beta run jobs deploy $GJOB \
   --project $PROJECT --region $GREGION \
   --image docker.io/vllm/vllm-openai:v0.33.0 \
   --command bash \
