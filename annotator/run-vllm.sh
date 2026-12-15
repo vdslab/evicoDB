@@ -15,9 +15,22 @@ cd "$(dirname "$0")"
 # The vLLM image has pydantic and httpx; extract.py also loads .env with python-dotenv
 python3 -c "import dotenv" 2>/dev/null || pip install -q python-dotenv==1.2.2
 
-vllm serve "$MODEL" --max-model-len "${MAX_MODEL_LEN:-32768}" --port 8000 &
+# Own process group, so vLLM and its engine process can be stopped together
+setsid vllm serve "$MODEL" --max-model-len "${MAX_MODEL_LEN:-32768}" --port 8000 &
 VLLM_PID=$!
-trap 'kill $VLLM_PID 2>/dev/null; wait $VLLM_PID 2>/dev/null' EXIT
+
+# Stop vLLM on exit. While it is loading weights it can ignore SIGTERM, and waiting on it then hung a
+# Cloud Run GPU job for 1h50m (2026-12-12), so after 30s the whole group is killed
+stop_vllm() {
+    kill -TERM -- -"$VLLM_PID" 2>/dev/null || return 0
+    for _ in $(seq 30); do
+        kill -0 "$VLLM_PID" 2>/dev/null || return 0
+        sleep 1
+    done
+    echo "vLLM did not stop within 30s; killing it" >&2
+    kill -KILL -- -"$VLLM_PID" 2>/dev/null
+}
+trap stop_vllm EXIT
 
 # Wait until the server answers (first start downloads the weights)
 python3 - "$VLLM_PID" "${VLLM_STARTUP_TIMEOUT:-1800}" <<'EOF' || exit 1
